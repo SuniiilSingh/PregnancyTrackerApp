@@ -21,6 +21,12 @@ assert.equal(springGapAppointment.getHours(), 3, 'moves a gap time to the first 
 assert.equal(springGapAppointment.getMinutes(), 0);
 assert.equal(calculateReminderDate('2025-03-08 11:59', 0, now), null, 'does not schedule an overdue appointment');
 assert.equal(calculateReminderDate('2025-03-08 12:30', 60, now), null, 'does not schedule a lead time that has already passed');
+const quietHours = { enabled: true, start: '22:00', end: '07:00' };
+const quietAdjusted = calculateReminderDate('2025-03-10 07:30', 60, now, quietHours);
+assert.equal(quietAdjusted.getHours(), 7, 'moves overnight reminders to quiet-hours end');
+assert.equal(quietAdjusted.getDate(), 10);
+assert.equal(calculateReminderDate('2025-03-10 09:00', 60, now, quietHours).getHours(), 8, 'keeps reminders outside quiet hours');
+assert.equal(calculateReminderDate('2025-03-10 07:30', 60, now, { enabled: true, start: 'bad', end: '07:00' }), null, 'rejects invalid quiet-hour settings');
 assert.equal(parseLocalAppointmentDateTime('2025-02-30 10:00'), null);
 assert.equal(reminderLeadLabel(1440), '1 day before');
 const reminders = [

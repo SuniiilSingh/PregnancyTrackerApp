@@ -8,7 +8,10 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit",
-    "test:reminders": "node tests/reminderSchedule.test.cjs"
+    "test:reminders": "node tests/reminderSchedule.test.cjs",
+    "test:content": "node tests/contentApi.test.cjs",
+    "test:care-summary": "node tests/careSummary.test.cjs",
+    "test": "npm run test:reminders && npm run test:content && npm run test:care-summary"
   },
   "dependencies": {
     "expo": "~58.0.0",

@@ -12,13 +12,19 @@ This requires a native development build. Expo Go does not include this project'
 
 Install dependencies with npm install, then generate a native development build with npx expo prebuild and run npm run ios or npm run android.
 
+Set `EXPO_PUBLIC_CONTENT_API_URL` to the backend base URL before starting or building the app to load published weekly content. The app offers the locales present in the published content catalog, requests the selected public catalog, and selects the current week on-device; it does not send the due date, pregnancy week, journal, appointment, or question records to the backend. Published content is cached in the encrypted local database for offline reading. Without a configured backend URL or previously downloaded content, the app shows the clinician-content-unavailable state.
+
+Set `EXPO_PUBLIC_SUPPORT_EMAIL` to provide a feedback contact. The app opens a blank email draft with a generic subject and does not attach pregnancy records. If unset, the app says that support contact is not configured.
+
 ## Scope
 
 - Due-date setup and date-only stage calculation.
-- Separate pregnancy records; archiving cancels reminders associated with that record.
-- Local appointment/question list and optional symptom journal.
+- Separate pregnancy records, including singleton/twins/triplets-or-more labels; archive or delete an ended record and cancel its reminders.
+- Local timeline for appointments, questions, symptoms, and wellbeing notes.
+- Optional postpartum notes for recovery, feeding, sleep, and diaper records after the user marks that a baby has arrived.
+- A shareable care-preparation summary with individually selectable due date, appointments, and open questions after an explicit Share tap; appointment notes and private journal notes are off unless separately selected.
 - Adjustable standard/large text size, JSON export, delete-all plus database-key deletion.
-- Notification permission is off by default. When enabled, future appointment reminders use a persisted encrypted timing preference: at appointment, 15 minutes, 1 hour (default), or 1 day before. Timing changes reschedule active-pregnancy reminders. Reminders are stored by appointment and pregnancy, cancelled on edit/delete/archive, and all cancelled when reminders are disabled. Appointment times use the device local timezone; invalid DST wall times and reminder times already in the past are skipped. Schema versions migrate forward without resetting newer versions; app versions with an unknown newer schema stop rather than resetting the version or overwriting the database.
+- Notification permission is off by default. When enabled, future appointment reminders use a persisted encrypted timing preference: at appointment, 15 minutes, 1 hour (default), or 1 day before. Configurable quiet hours move reminders to the next quiet-hours end unless that would be after the appointment. Timing changes reschedule active-pregnancy reminders. Reminders are stored by appointment and pregnancy, cancelled on edit/delete/archive, and all cancelled when reminders are disabled. Appointment times use the device local timezone; invalid DST wall times and reminder times already in the past are skipped. Schema versions migrate forward without resetting newer versions; app versions with an unknown newer schema stop rather than resetting the version or overwriting the database.
 - Weekly content is intentionally empty until a clinician-reviewed item is published by the backend.
 
 Reminder notifications use generic lock-screen text and do not include appointment time or type.
