@@ -60,6 +60,7 @@ export type ReminderLeadMinutes = 0 | 15 | 60 | 1440;
 export type QuietHours = { enabled: boolean; start: string; end: string };
 
 export type ExportBundle = {
+  formatVersion?: 1;
   exportedAt: string;
   pregnancies: Pregnancy[];
   appointments: Appointment[];
@@ -71,6 +72,130 @@ export type ExportBundle = {
   quietHours: QuietHours;
   contentLocale: string;
 };
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function requiredString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`Backup is missing a valid ${field}.`);
+  return value;
+}
+
+function optionalString(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new Error(`Backup has an invalid ${field}.`);
+  return value;
+}
+
+function requiredArray(value: unknown, field: string): unknown[] {
+  if (!Array.isArray(value)) throw new Error(`Backup is missing a valid ${field} list.`);
+  return value;
+}
+
+function validBackupDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const parsed = new Date(Date.UTC(year ?? 0, (month ?? 1) - 1, day ?? 0));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === (month ?? 1) - 1 && parsed.getUTCDate() === day;
+}
+
+export function parseExportBundle(value: unknown): ExportBundle {
+  const root = objectValue(value);
+  if (!root || (root.formatVersion !== undefined && root.formatVersion !== 1)) {
+    throw new Error('This file is not a supported Pregnancy Companion backup.');
+  }
+  const exportedAt = requiredString(root.exportedAt, 'export date');
+  if (!Number.isFinite(Date.parse(exportedAt))) throw new Error('Backup export date is invalid.');
+
+  const pregnancies: Pregnancy[] = requiredArray(root.pregnancies, 'pregnancy').map((entry) => {
+    const row = objectValue(entry);
+    if (!row) throw new Error('Backup contains an invalid pregnancy record.');
+    const dueDate = requiredString(row.dueDate, 'due date');
+    if (!validBackupDate(dueDate)) throw new Error('Backup contains an invalid due date.');
+    const plurality = row.plurality ?? 1;
+    if (plurality !== 1 && plurality !== 2 && plurality !== 3) throw new Error('Backup contains an invalid pregnancy type.');
+    const status = row.status;
+    if (status !== 'active' && status !== 'ended' && status !== 'archived') throw new Error('Backup contains an invalid pregnancy status.');
+    const createdAt = requiredString(row.createdAt, 'pregnancy creation date');
+    const updatedAt = requiredString(row.updatedAt, 'pregnancy update date');
+    if (!Number.isFinite(Date.parse(createdAt)) || !Number.isFinite(Date.parse(updatedAt))) throw new Error('Backup contains an invalid pregnancy timestamp.');
+    return {
+      id: requiredString(row.id, 'pregnancy ID'), label: optionalString(row.label, 'pregnancy label'), dueDate,
+      datingBasis: typeof row.datingBasis === 'string' ? row.datingBasis : 'due-date', plurality, status,
+      createdAt, updatedAt,
+    };
+  });
+  const pregnancyIds = new Set(pregnancies.map((item) => item.id));
+  if (pregnancyIds.size !== pregnancies.length) throw new Error('Backup contains duplicate pregnancy IDs.');
+
+  const appointments: Appointment[] = requiredArray(root.appointments, 'appointment').map((entry) => {
+    const row = objectValue(entry);
+    if (!row) throw new Error('Backup contains an invalid appointment.');
+    const pregnancyId = requiredString(row.pregnancyId, 'appointment pregnancy ID');
+    if (!pregnancyIds.has(pregnancyId)) throw new Error('Backup contains an appointment without a pregnancy record.');
+    return {
+      id: requiredString(row.id, 'appointment ID'), pregnancyId,
+      startsAt: requiredString(row.startsAt, 'appointment date'), type: optionalString(row.type, 'appointment type'),
+      location: optionalString(row.location, 'appointment location'), notes: optionalString(row.notes, 'appointment notes'),
+    };
+  });
+  const appointmentIds = new Set(appointments.map((item) => item.id));
+  if (appointmentIds.size !== appointments.length) throw new Error('Backup contains duplicate appointment IDs.');
+
+  const questions: Question[] = requiredArray(root.questions, 'question').map((entry) => {
+    const row = objectValue(entry);
+    if (!row) throw new Error('Backup contains an invalid question.');
+    const pregnancyId = requiredString(row.pregnancyId, 'question pregnancy ID');
+    const appointmentId = optionalString(row.appointmentId, 'question appointment ID');
+    if (!pregnancyIds.has(pregnancyId) || (appointmentId !== null && !appointmentIds.has(appointmentId))) throw new Error('Backup contains a question with a missing linked record.');
+    const status = row.status;
+    if (status !== 'open' && status !== 'asked') throw new Error('Backup contains an invalid question status.');
+    const createdAt = requiredString(row.createdAt, 'question date');
+    if (!Number.isFinite(Date.parse(createdAt))) throw new Error('Backup contains an invalid question timestamp.');
+    return { id: requiredString(row.id, 'question ID'), pregnancyId, appointmentId, text: requiredString(row.text, 'question text'), status, createdAt };
+  });
+  if (new Set(questions.map((item) => item.id)).size !== questions.length) throw new Error('Backup contains duplicate question IDs.');
+
+  const symptomEntries: SymptomEntry[] = requiredArray(root.symptomEntries, 'journal entry').map((entry) => {
+    const row = objectValue(entry);
+    if (!row) throw new Error('Backup contains an invalid journal entry.');
+    const pregnancyId = requiredString(row.pregnancyId, 'journal pregnancy ID');
+    const entryType = row.entryType ?? 'symptom';
+    const severity = row.severity ?? null;
+    const occurredAt = requiredString(row.occurredAt, 'journal date');
+    if (!pregnancyIds.has(pregnancyId) || (entryType !== 'symptom' && entryType !== 'wellbeing') || (severity !== null && (!Number.isInteger(severity) || Number(severity) < 1 || Number(severity) > 5)) || !Number.isFinite(Date.parse(occurredAt))) throw new Error('Backup contains an invalid journal entry.');
+    return { id: requiredString(row.id, 'journal ID'), pregnancyId, occurredAt, entryType, category: requiredString(row.category, 'journal label'), severity: severity as number | null, notes: optionalString(row.notes, 'journal notes') };
+  });
+  if (new Set(symptomEntries.map((item) => item.id)).size !== symptomEntries.length) throw new Error('Backup contains duplicate journal IDs.');
+
+  const postpartumEntries: PostpartumEntry[] = (root.postpartumEntries === undefined ? [] : requiredArray(root.postpartumEntries, 'postpartum entry')).map((entry) => {
+    const row = objectValue(entry);
+    if (!row) throw new Error('Backup contains an invalid postpartum entry.');
+    const pregnancyId = requiredString(row.pregnancyId, 'postpartum pregnancy ID');
+    const occurredAt = requiredString(row.occurredAt, 'postpartum date');
+    const kind = row.kind;
+    if (!pregnancyIds.has(pregnancyId) || !['recovery', 'feeding', 'sleep', 'diaper', 'note'].includes(String(kind)) || !Number.isFinite(Date.parse(occurredAt))) throw new Error('Backup contains an invalid postpartum entry.');
+    return { id: requiredString(row.id, 'postpartum ID'), pregnancyId, occurredAt, kind: kind as PostpartumKind, notes: requiredString(row.notes, 'postpartum note') };
+  });
+  if (new Set(postpartumEntries.map((item) => item.id)).size !== postpartumEntries.length) throw new Error('Backup contains duplicate postpartum IDs.');
+
+  const quiet = objectValue(root.quietHours);
+  const quietHours: QuietHours = {
+    enabled: quiet?.enabled !== false,
+    start: typeof quiet?.start === 'string' ? quiet.start : '22:00',
+    end: typeof quiet?.end === 'string' ? quiet.end : '07:00',
+  };
+  const reminderLeadMinutes = root.reminderLeadMinutes ?? DEFAULT_REMINDER_LEAD_MINUTES;
+  if (![0, 15, 60, 1440].includes(Number(reminderLeadMinutes)) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.end) || quietHours.start === quietHours.end) throw new Error('Backup contains invalid reminder preferences.');
+  return {
+    formatVersion: 1, exportedAt, pregnancies, appointments, questions, symptomEntries, postpartumEntries,
+    notificationsEnabled: root.notificationsEnabled === true, reminderLeadMinutes: Number(reminderLeadMinutes) as ReminderLeadMinutes,
+    quietHours, contentLocale: typeof root.contentLocale === 'string' && root.contentLocale.trim() ? root.contentLocale : 'en-US',
+  };
+}
 
 async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   if (!databasePromise) databasePromise = openDatabase();
@@ -419,7 +544,41 @@ export async function exportAll(): Promise<ExportBundle> {
     getQuietHours(),
     getContentLocale(),
   ]);
-  return { exportedAt: new Date().toISOString(), pregnancies, appointments, questions, symptomEntries, postpartumEntries, notificationsEnabled, reminderLeadMinutes, quietHours, contentLocale };
+  return { formatVersion: 1, exportedAt: new Date().toISOString(), pregnancies, appointments, questions, symptomEntries, postpartumEntries, notificationsEnabled, reminderLeadMinutes, quietHours, contentLocale };
+}
+
+export async function restoreAll(value: unknown): Promise<ExportBundle> {
+  const bundle = parseExportBundle(value);
+  const db = await getDatabase();
+  await db.withTransactionAsync(async () => {
+    await db.execAsync('DELETE FROM appointment_reminders; DELETE FROM pregnancies;');
+    for (const pregnancy of bundle.pregnancies) {
+      await db.runAsync('INSERT INTO pregnancies (id, label, due_date, dating_basis, plurality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', pregnancy.id, pregnancy.label, pregnancy.dueDate, pregnancy.datingBasis, pregnancy.plurality, pregnancy.status, pregnancy.createdAt, pregnancy.updatedAt);
+    }
+    for (const appointment of bundle.appointments) {
+      await db.runAsync('INSERT INTO appointments (id, pregnancy_id, starts_at, type, location, notes) VALUES (?, ?, ?, ?, ?, ?)', appointment.id, appointment.pregnancyId, appointment.startsAt, appointment.type, appointment.location, appointment.notes);
+    }
+    for (const question of bundle.questions) {
+      await db.runAsync('INSERT INTO questions (id, pregnancy_id, appointment_id, text, status, created_at) VALUES (?, ?, ?, ?, ?, ?)', question.id, question.pregnancyId, question.appointmentId, question.text, question.status, question.createdAt);
+    }
+    for (const entry of bundle.symptomEntries) {
+      await db.runAsync('INSERT INTO symptom_entries (id, pregnancy_id, occurred_at, entry_type, category, severity, notes) VALUES (?, ?, ?, ?, ?, ?, ?)', entry.id, entry.pregnancyId, entry.occurredAt, entry.entryType, entry.category, entry.severity, entry.notes);
+    }
+    for (const entry of bundle.postpartumEntries) {
+      await db.runAsync('INSERT INTO postpartum_entries (id, pregnancy_id, occurred_at, kind, notes) VALUES (?, ?, ?, ?, ?)', entry.id, entry.pregnancyId, entry.occurredAt, entry.kind, entry.notes);
+    }
+    for (const [key, stored] of [
+      ['notifications_enabled', 'false'],
+      ['reminder_lead_minutes', String(bundle.reminderLeadMinutes)],
+      ['quiet_hours_enabled', String(bundle.quietHours.enabled)],
+      ['quiet_hours_start', bundle.quietHours.start],
+      ['quiet_hours_end', bundle.quietHours.end],
+      ['content_locale', bundle.contentLocale],
+    ] as const) {
+      await db.runAsync('INSERT INTO preferences (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, stored);
+    }
+  });
+  return bundle;
 }
 
 export async function deleteAllLocalData(): Promise<void> {

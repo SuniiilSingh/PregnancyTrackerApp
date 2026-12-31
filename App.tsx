@@ -3,6 +3,7 @@ import {
   Alert, Linking, Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
+import * as DocumentPicker from 'expo-document-picker';
 import * as Notifications from 'expo-notifications';
 import * as Sharing from 'expo-sharing';
 import { loadPublishedLocales, loadPublishedWeeks, PublishedWeekContent, WeekContentResult } from './src/contentApi';
@@ -14,7 +15,7 @@ import {
   getCachedPublishedContent, getContentLocale, getNotificationsEnabled, getQuietHours, listAppointments, listPostpartumEntries, listPregnancies, listQuestions, listSymptoms,
   savePregnancy, setNotificationsEnabled, setPregnancyStatus, setQuestionStatus, setTextSize, getTextSize, updateAppointment, updateQuestionText, updateSymptomEntry,
   listAppointmentReminders, saveAppointmentReminder, deleteAppointmentReminder, getReminderLeadMinutes, setReminderLeadMinutes, setCachedPublishedContent, setContentLocale, setQuietHours, ReminderLeadMinutes, QuietHours,
-  Appointment, Pregnancy, PostpartumEntry, PostpartumKind, Question, SymptomEntry,
+  Appointment, Pregnancy, PostpartumEntry, PostpartumKind, Question, SymptomEntry, parseExportBundle, restoreAll,
 } from './src/storage';
 
 const TextScaleContext = createContext(1);
@@ -467,6 +468,53 @@ export default function App() {
     }
   }
 
+  async function restoreData() {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['application/json', 'text/json'],
+        copyToCacheDirectory: true,
+      });
+      if (picked.canceled) return;
+      const asset = picked.assets[0];
+      if (!asset) throw new Error('The selected file could not be opened.');
+      if (asset.size !== undefined && asset.size > 25 * 1024 * 1024) throw new Error('Backup files must be 25 MB or smaller.');
+      const content = await FileSystem.readAsStringAsync(asset.uri);
+      const bundle = parseExportBundle(JSON.parse(content) as unknown);
+      const details = `${bundle.pregnancies.length} pregnancy record(s), ${bundle.appointments.length} appointment(s), ${bundle.questions.length} question(s), ${bundle.symptomEntries.length} journal entry(s), and ${bundle.postpartumEntries.length} postpartum note(s).`;
+      Alert.alert(
+        'Replace records with this backup?',
+        `${details}\n\nCurrent records will be replaced. Appointment reminders will stay off after restore; you can turn them on in Settings.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Replace and restore', style: 'destructive', onPress: () => void applyRestore(bundle) },
+        ],
+      );
+    } catch (e) {
+      Alert.alert('Could not read backup', e instanceof Error ? e.message : 'Choose a Pregnancy Companion JSON backup and try again.');
+    }
+  }
+
+  async function applyRestore(bundle: Awaited<ReturnType<typeof parseExportBundle>>) {
+    try {
+      await Notifications.cancelAllScheduledNotificationsAsync();
+      const restored = await restoreAll(bundle);
+      setPostpartumPregnancyId(null);
+      setPostpartumEntries([]);
+      setNotificationsState(false);
+      setReminderLeadMinutesState(restored.reminderLeadMinutes);
+      setQuietHoursState(restored.quietHours);
+      setContentLocaleState(restored.contentLocale);
+      setEditingAppointmentId(null); setEditingQuestionId(null); setEditingSymptomId(null);
+      setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes(''); setQuestionText('');
+      setSymptomCategory(''); setSymptomSeverity(''); setSymptomNotes('');
+      await reload();
+      Alert.alert('Backup restored', 'Your records are back on this device. Appointment reminders are off; turn them on in Settings when you are ready.');
+    } catch (e) {
+      Alert.alert('Restore failed', e instanceof Error ? e.message : 'Your records were not restored. Please try again.');
+      await reload();
+    }
+  }
+
   async function shareCareSummary() {
     if (!activePregnancy) return;
     const directory = FileSystem.cacheDirectory;
@@ -710,6 +758,8 @@ export default function App() {
         <Button title="Save quiet hours" secondary onPress={() => void saveQuietHours(quietHours)} />
         <ScaledText style={styles.caption}>Reminders that fall during quiet hours move to the next quiet-hours end, unless that would be after the appointment.</ScaledText>
         <Button title="Export my records" onPress={() => void exportData()} />
+        <ScaledText style={styles.caption}>Exports are readable JSON files. Keep them somewhere private. You can restore one later; restoring replaces the records currently on this device.</ScaledText>
+        <Button title="Restore records from backup" secondary onPress={() => void restoreData()} />
         <Button title="Delete all local records" onPress={() => void deleteData()} danger />
       </Card>
       <Card>
