@@ -28,3 +28,15 @@ Set `EXPO_PUBLIC_SUPPORT_EMAIL` to provide a feedback contact. The app opens a b
 - Weekly content is intentionally empty until a clinician-reviewed item is published by the backend.
 
 Reminder notifications use generic lock-screen text and do not include appointment time or type.
+
+## Planning and continuity
+
+Open My plan on Home to manage a visit list, packing, birth preferences, contacts, milestones and support tasks. A personal timer records start and stop timestamps using the device clock. Only one timer per pregnancy can run. Closing that record stops it. Share selected items sends just the preview text to the device sheet. Appointment notes, contact lists, timers and journal data are excluded. In Care prep you can link a new question to a visit or choose separate optional sections for the care summary.
+
+End tracking stores a private ended record with read-only history. Move to postpartum is a separate choice. Existing archived records retain access to their postpartum notes. Review/delete closed records under Records.
+
+Schema 6 adds plan_items. Export format 2 adds plans and reading preferences. The restore picker accepts JSON up to 25 MB and supports version 1 and legacy unversioned files. Exported JSON is readable outside the encrypted database. Restoring replaces records and disables reminders. Uninstalling the app without a backup can lose data. Prefer a new build that supports version 2 when restoring. Never downgrade a migrated device.
+
+The library requests a public regional snapshot under /api/v1/content/library. A successful empty response removes previous articles. Downloaded copies are shown for up to seven days with a date. Search, short view, bookmarks and hidden articles stay local. Legacy undated caches need a fresh connection after upgrade. Correction drafts include the locale, week and edition only when the user chooses to open feedback. Configure EXPO_PUBLIC_SUPPORT_EMAIL for a monitored inbox.
+
+Use Node with node:sqlite support for npm test. The continuity suite uses SQLite in memory with simulated native providers. Check actual SQLCipher, the share sheet, notification permission and accessibility on native devices too.

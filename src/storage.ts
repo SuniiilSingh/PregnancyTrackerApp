@@ -59,8 +59,28 @@ export type TextSize = 'standard' | 'large';
 export type ReminderLeadMinutes = 0 | 15 | 60 | 1440;
 export type QuietHours = { enabled: boolean; start: string; end: string };
 
+export const planKinds = ['Visit checklist', 'Hospital bag', 'Birth preferences', 'Care contacts', 'Milestones', 'Support tasks', 'Timer'] as const;
+export type PlanKind = typeof planKinds[number];
+export type PlanItem = {
+  id: string; pregnancyId: string; kind: PlanKind; text: string;
+  createdAt: string; finishedAt: string | null;
+};
+export type ReadingPreferences = { saved: string[]; hidden: string[]; brief: boolean };
+export const defaultReading: ReadingPreferences = { saved: [], hidden: [], brief: false };
+
+function parseReading(raw: unknown): ReadingPreferences {
+  const value = objectValue(raw);
+  if (!value || typeof value.brief !== 'boolean' || !Array.isArray(value.saved) || !Array.isArray(value.hidden)
+      || ![...value.saved, ...value.hidden].every(key => typeof key === 'string' && /^[a-zA-Z0-9-]{1,35}\/(?:[1-9]|[1-3]\d|4[0-2])$/.test(key))) {
+    throw new Error('Invalid reading preferences.');
+  }
+  return { saved: value.saved, hidden: value.hidden, brief: value.brief };
+}
+
 export type ExportBundle = {
-  formatVersion?: 1;
+  formatVersion: 2;
+  plans: PlanItem[];
+  reading: ReadingPreferences;
   exportedAt: string;
   pregnancies: Pregnancy[];
   appointments: Appointment[];
@@ -104,7 +124,7 @@ function validBackupDate(value: string): boolean {
 
 export function parseExportBundle(value: unknown): ExportBundle {
   const root = objectValue(value);
-  if (!root || (root.formatVersion !== undefined && root.formatVersion !== 1)) {
+  if (!root || (root.formatVersion !== undefined && root.formatVersion !== 1 && root.formatVersion !== 2)) {
     throw new Error('This file is not a supported Pregnancy Companion backup.');
   }
   const exportedAt = requiredString(root.exportedAt, 'export date');
@@ -142,6 +162,12 @@ export function parseExportBundle(value: unknown): ExportBundle {
       location: optionalString(row.location, 'appointment location'), notes: optionalString(row.notes, 'appointment notes'),
     };
   });
+  for (const a of appointments) {
+    if (!validBackupDate(a.startsAt.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d$/.test(a.startsAt)) {
+      throw new Error('Invalid appointment date or time.');
+    }
+  }
+  const owners = new Map(appointments.map(item => [item.id, item.pregnancyId]));
   const appointmentIds = new Set(appointments.map((item) => item.id));
   if (appointmentIds.size !== appointments.length) throw new Error('Backup contains duplicate appointment IDs.');
 
@@ -150,7 +176,7 @@ export function parseExportBundle(value: unknown): ExportBundle {
     if (!row) throw new Error('Backup contains an invalid question.');
     const pregnancyId = requiredString(row.pregnancyId, 'question pregnancy ID');
     const appointmentId = optionalString(row.appointmentId, 'question appointment ID');
-    if (!pregnancyIds.has(pregnancyId) || (appointmentId !== null && !appointmentIds.has(appointmentId))) throw new Error('Backup contains a question with a missing linked record.');
+    if (!pregnancyIds.has(pregnancyId) || (appointmentId !== null && owners.get(appointmentId) !== pregnancyId)) throw new Error('Backup contains a question with a missing linked record.');
     const status = row.status;
     if (status !== 'open' && status !== 'asked') throw new Error('Backup contains an invalid question status.');
     const createdAt = requiredString(row.createdAt, 'question date');
@@ -177,21 +203,43 @@ export function parseExportBundle(value: unknown): ExportBundle {
     const pregnancyId = requiredString(row.pregnancyId, 'postpartum pregnancy ID');
     const occurredAt = requiredString(row.occurredAt, 'postpartum date');
     const kind = row.kind;
-    if (!pregnancyIds.has(pregnancyId) || !['recovery', 'feeding', 'sleep', 'diaper', 'note'].includes(String(kind)) || !Number.isFinite(Date.parse(occurredAt))) throw new Error('Backup contains an invalid postpartum entry.');
+    if (!pregnancyIds.has(pregnancyId) || typeof kind !== 'string' || !['recovery', 'feeding', 'sleep', 'diaper', 'note'].includes(kind) || !Number.isFinite(Date.parse(occurredAt))) throw new Error('Backup contains an invalid postpartum entry.');
     return { id: requiredString(row.id, 'postpartum ID'), pregnancyId, occurredAt, kind: kind as PostpartumKind, notes: requiredString(row.notes, 'postpartum note') };
   });
   if (new Set(postpartumEntries.map((item) => item.id)).size !== postpartumEntries.length) throw new Error('Backup contains duplicate postpartum IDs.');
 
+  const current = root.formatVersion === 2;
+  const plans: PlanItem[] = (current ? requiredArray(root.plans, 'plan') : []).map(entry => {
+    const item = objectValue(entry);
+    if (!item || !planKinds.some(k => k === item.kind)) throw new Error('Invalid plan item.');
+    const pregnancyId = requiredString(item.pregnancyId, 'plan pregnancy');
+    const createdAt = requiredString(item.createdAt, 'plan time');
+    const finishedAt = optionalString(item.finishedAt, 'finish time');
+    if (!pregnancyIds.has(pregnancyId) || !Number.isFinite(Date.parse(createdAt)) ||
+      (finishedAt !== null && (!Number.isFinite(Date.parse(finishedAt)) || Date.parse(finishedAt) < Date.parse(createdAt)))) {
+      throw new Error('Invalid plan record or time.');
+    }
+    return { id: requiredString(item.id, 'plan ID'), pregnancyId, kind: item.kind as PlanKind,
+      text: requiredString(item.text, 'plan text'), createdAt, finishedAt };
+  });
+  if (new Set(plans.map(item => item.id)).size !== plans.length) throw new Error('Duplicate plan IDs.');
+  const running = plans.filter(item => item.kind === 'Timer' && !item.finishedAt);
+  if (running.length !== new Set(running.map(item => item.pregnancyId)).size) throw new Error('Duplicate running timers.');
+  const reading = current ? parseReading(root.reading) : defaultReading;
   const quiet = objectValue(root.quietHours);
+  if (root.contentLocale !== undefined && (typeof root.contentLocale !== 'string' ||
+    !/^[A-Za-z]{2,8}(-[a-zA-Z0-9]{1,8})*$/.test(root.contentLocale) || root.contentLocale.length > 35)) {
+    throw new Error('Invalid content language.');
+  }
   const quietHours: QuietHours = {
     enabled: quiet?.enabled !== false,
     start: typeof quiet?.start === 'string' ? quiet.start : '22:00',
     end: typeof quiet?.end === 'string' ? quiet.end : '07:00',
   };
   const reminderLeadMinutes = root.reminderLeadMinutes ?? DEFAULT_REMINDER_LEAD_MINUTES;
-  if (![0, 15, 60, 1440].includes(Number(reminderLeadMinutes)) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.end) || quietHours.start === quietHours.end) throw new Error('Backup contains invalid reminder preferences.');
+  if (typeof reminderLeadMinutes !== 'number' || ![0, 15, 60, 1440].includes(reminderLeadMinutes) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(quietHours.end) || quietHours.start === quietHours.end) throw new Error('Backup contains invalid reminder preferences.');
   return {
-    formatVersion: 1, exportedAt, pregnancies, appointments, questions, symptomEntries, postpartumEntries,
+    formatVersion: 2, plans, reading, exportedAt, pregnancies, appointments, questions, symptomEntries, postpartumEntries,
     notificationsEnabled: root.notificationsEnabled === true, reminderLeadMinutes: Number(reminderLeadMinutes) as ReminderLeadMinutes,
     quietHours, contentLocale: typeof root.contentLocale === 'string' && root.contentLocale.trim() ? root.contentLocale : 'en-US',
   };
@@ -223,7 +271,7 @@ async function openDatabase(): Promise<SQLite.SQLiteDatabase> {
   await db.execAsync('PRAGMA foreign_keys = ON');
   const versionRow = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const schemaVersion = versionRow?.user_version ?? 0;
-  if (schemaVersion > 5) {
+  if (schemaVersion > 6) {
     await db.closeAsync();
     throw new Error('This database was created by a newer app version. Update the app to open these records.');
   }
@@ -294,7 +342,59 @@ async function openDatabase(): Promise<SQLite.SQLiteDatabase> {
     );
     PRAGMA user_version = 5;
   `);
+  if (schemaVersion < 6) await db.withTransactionAsync(async () => {
+    await db.execAsync(`
+      CREATE TABLE plan_items (
+        id TEXT PRIMARY KEY NOT NULL,
+        pregnancy_id TEXT NOT NULL REFERENCES pregnancies(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT
+      );
+      CREATE INDEX plan_owner ON plan_items(pregnancy_id, created_at);
+      CREATE UNIQUE INDEX one_running_timer ON plan_items(pregnancy_id) WHERE kind = 'Timer' AND finished_at IS NULL;
+      PRAGMA user_version = 6;
+    `);
+  });
   return db;
+}
+
+export async function getReading(): Promise<ReadingPreferences> {
+  const db = await getDatabase();
+  const row = await db.getFirstAsync<{ value: string }>("SELECT value FROM preferences WHERE key = 'reading'");
+  return row ? parseReading(JSON.parse(row.value)) : defaultReading;
+}
+
+export async function saveReading(value: ReadingPreferences) {
+  const db = await getDatabase();
+  await db.runAsync("INSERT OR REPLACE INTO preferences(key,value) VALUES ('reading',?)", JSON.stringify(value));
+}
+
+const planSelect = 'SELECT id, pregnancy_id AS pregnancyId, kind, text, created_at AS createdAt, finished_at AS finishedAt FROM plan_items';
+
+export async function listPlans(owner: string) {
+  const db = await getDatabase();
+  return db.getAllAsync<PlanItem>(planSelect + ' WHERE pregnancy_id=? ORDER BY created_at DESC', owner);
+}
+
+async function insertPlan(db: SQLite.SQLiteDatabase, item: PlanItem) {
+  await db.runAsync('INSERT INTO plan_items(id,pregnancy_id,kind,text,created_at,finished_at) VALUES (?,?,?,?,?,?)',
+    item.id, item.pregnancyId, item.kind, item.text, item.createdAt, item.finishedAt);
+}
+
+export async function addPlan(pregnancyId: string, kind: PlanKind, text: string) {
+  const db = await getDatabase();
+  await insertPlan(db, { id: Crypto.randomUUID(), pregnancyId, kind, text: text.trim(),
+    createdAt: new Date().toISOString(), finishedAt: null });
+}
+
+export async function updatePlan(item: PlanItem) {
+  const db = await getDatabase();
+  await db.runAsync('UPDATE plan_items SET text=?, finished_at=? WHERE id=? AND pregnancy_id=?',
+    item.text.trim(), item.finishedAt, item.id, item.pregnancyId);
+}
+
+export async function removePlan(item: PlanItem) {
+  const db = await getDatabase();
+  await db.runAsync('DELETE FROM plan_items WHERE id=? AND pregnancy_id=?', item.id, item.pregnancyId);
 }
 
 export async function listPregnancies(): Promise<Pregnancy[]> {
@@ -323,7 +423,12 @@ export async function savePregnancy(input: { id?: string; label?: string; dueDat
 
 export async function setPregnancyStatus(id: string, status: Pregnancy['status']): Promise<void> {
   const db = await getDatabase();
-  await db.runAsync('UPDATE pregnancies SET status = ?, updated_at = ? WHERE id = ?', status, new Date().toISOString(), id);
+  const at = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    if (status !== 'active') await db.runAsync(
+      "UPDATE plan_items SET finished_at=MAX(created_at,?) WHERE pregnancy_id=? AND kind='Timer' AND finished_at IS NULL", at, id);
+    await db.runAsync('UPDATE pregnancies SET status = ?, updated_at = ? WHERE id = ?', status, at, id);
+  });
 }
 
 export async function deletePregnancyRecord(id: string): Promise<void> {
@@ -544,17 +649,21 @@ export async function exportAll(): Promise<ExportBundle> {
     getQuietHours(),
     getContentLocale(),
   ]);
-  return { formatVersion: 1, exportedAt: new Date().toISOString(), pregnancies, appointments, questions, symptomEntries, postpartumEntries, notificationsEnabled, reminderLeadMinutes, quietHours, contentLocale };
+  const plans = await db.getAllAsync<PlanItem>(planSelect);
+  const reading = await getReading();
+  return { formatVersion: 2, plans, reading, exportedAt: new Date().toISOString(), pregnancies, appointments, questions, symptomEntries, postpartumEntries, notificationsEnabled, reminderLeadMinutes, quietHours, contentLocale };
 }
 
 export async function restoreAll(value: unknown): Promise<ExportBundle> {
   const bundle = parseExportBundle(value);
   const db = await getDatabase();
   await db.withTransactionAsync(async () => {
-    await db.execAsync('DELETE FROM appointment_reminders; DELETE FROM pregnancies;');
+    await db.execAsync('DELETE FROM appointment_reminders; DELETE FROM pregnancies; DELETE FROM preferences;');
     for (const pregnancy of bundle.pregnancies) {
       await db.runAsync('INSERT INTO pregnancies (id, label, due_date, dating_basis, plurality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', pregnancy.id, pregnancy.label, pregnancy.dueDate, pregnancy.datingBasis, pregnancy.plurality, pregnancy.status, pregnancy.createdAt, pregnancy.updatedAt);
     }
+    for (const item of bundle.plans) await insertPlan(db, item);
+    await db.runAsync("INSERT INTO preferences(key,value) VALUES ('reading',?)", JSON.stringify(bundle.reading));
     for (const appointment of bundle.appointments) {
       await db.runAsync('INSERT INTO appointments (id, pregnancy_id, starts_at, type, location, notes) VALUES (?, ?, ?, ?, ?, ?)', appointment.id, appointment.pregnancyId, appointment.startsAt, appointment.type, appointment.location, appointment.notes);
     }

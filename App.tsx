@@ -1,12 +1,16 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useRef, useMemo, useState } from 'react';
 import {
-  Alert, Linking, Pressable, SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, View,
+  Alert, AppState, Linking, Platform, Pressable, SafeAreaView, ScrollView, StatusBar, View,
 } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Notifications from 'expo-notifications';
 import * as Sharing from 'expo-sharing';
-import { loadPublishedLocales, loadPublishedWeeks, PublishedWeekContent, WeekContentResult } from './src/contentApi';
+import { cachedLibrary, fetchLibrary, Library } from './src/contentApi';
+import { Card, Field, Button, styles, TextScaleContext, ScaledText } from './src/ui';
+import { Article, LibraryView } from './src/LibraryView';
+import { Planner } from './src/Planner';
+import { defaultReading, ReadingPreferences, saveReading, getReading, PlanItem, listPlans } from './src/storage';
 import { buildCareSummary } from './src/careSummary';
 import { calculateReminderDate, parseLocalAppointmentDateTime, remindersForPregnancy, REMINDER_LEAD_CHOICES, reminderLeadLabel } from './src/reminderSchedule';
 import {
@@ -18,9 +22,9 @@ import {
   Appointment, Pregnancy, PostpartumEntry, PostpartumKind, Question, SymptomEntry, parseExportBundle, restoreAll,
 } from './src/storage';
 
-const TextScaleContext = createContext(1);
 
-type Screen = 'home' | 'pregnancies' | 'appointments' | 'journal' | 'postpartum' | 'settings';
+
+type Screen = 'planner' | 'library' | 'home' | 'pregnancies' | 'appointments' | 'journal' | 'postpartum' | 'settings';
 
 function daysBetweenLocalDates(from: string, to: string): number {
   const parse = (value: string) => {
@@ -49,9 +53,9 @@ function gestationalStage(dueDate: string): string {
   return `${week} weeks, ${day} days`; 
 }
 
-function gestationalWeek(dueDate: string): number {
+function gestationalWeek(dueDate: string): number | null {
   const daysPregnant = 280 - daysBetweenLocalDates(todayLocal(), dueDate);
-  return Math.max(1, Math.min(42, Math.floor(Math.max(0, daysPregnant) / 7)));
+  return daysPregnant < 0 || daysPregnant >= 301 ? null : Math.max(1, Math.floor(daysPregnant / 7));
 }
 
 function validAppointmentDateTime(value: string): boolean {
@@ -80,7 +84,17 @@ export default function App() {
   const [postpartumPregnancyId, setPostpartumPregnancyId] = useState<string | null>(null);
   const [postpartumKind, setPostpartumKind] = useState<PostpartumKind>('recovery');
   const [postpartumNotes, setPostpartumNotes] = useState('');
-  const [weekContent, setWeekContent] = useState<WeekContentResult>({ status: 'not-configured' });
+  const [library, setLibrary] = useState<Library | null>(null);
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [reading, setReading] = useState<ReadingPreferences>(defaultReading);
+  const [plans, setPlans] = useState<PlanItem[]>([]);
+  const [linkedVisit, setLinkedVisit] = useState<string | null>(null);
+  const [location, setLocation] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const [summaryPreview, setSummaryPreview] = useState('');
+  const revision = useRef(0);
   const [contentRefresh, setContentRefresh] = useState(0);
   const [contentLocale, setContentLocaleState] = useState('en-US');
   const [publishedLocales, setPublishedLocales] = useState<string[]>(['en-US']);
@@ -116,83 +130,91 @@ export default function App() {
     [pregnancies, selectedId],
   );
 
+  function resetPrivacy() {
+    setSummaryPreview('');
+    setIncludeJournalInSummary(false); setIncludeAppointmentNotesInSummary(false);
+    setIncludeDueDateInSummary(true); setIncludeAppointmentsInSummary(true); setIncludeQuestionsInSummary(true);
+  }
+
+  function resetForms() {
+    resetPrivacy(); setLocation(''); setLinkedVisit(null); setPostpartumNotes('');
+    setEditingAppointmentId(null); setEditingQuestionId(null); setEditingSymptomId(null);
+    setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes('');
+    setQuestionText(''); setSymptomCategory(''); setSymptomSeverity(''); setSymptomNotes('');
+    setLabel(''); setDueDate(''); setPlurality(1); setEditDueDate('');
+  }
+
+  useEffect(() => { if (screen !== 'appointments') resetPrivacy(); }, [screen]);
+
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', next => {
+      if (next === 'active') { setNow(Date.now()); setContentRefresh(value => value + 1); }
+    });
+    const timer = setInterval(() => setNow(Date.now()), 60000);
+    return () => { listener.remove(); clearInterval(timer); };
+  }, []);
+
   async function reload(preferredId?: string) {
+    setSummaryPreview('');
+    const request = ++revision.current;
     try {
-      setError('');
       const records = await listPregnancies();
-      setPregnancies(records);
-      const chosen = records.find((item) => item.id === preferredId && item.status === 'active') ?? records.find((item) => item.id === selectedId && item.status === 'active') ?? records.find((item) => item.status === 'active') ?? null;
-      if (preferredId && preferredId !== selectedId) {
-        setEditingAppointmentId(null); setEditingQuestionId(null); setEditingSymptomId(null);
-        setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes('');
-        setQuestionText(''); setSymptomCategory(''); setSymptomSeverity(''); setSymptomNotes('');
-      }
-      setSelectedId(chosen?.id ?? null);
+      const chosen = records.find(item => item.id === (preferredId ?? selectedId) && item.status === 'active')
+        ?? records.find(item => item.status === 'active') ?? null;
+      const [enabled, lead, hours, locale, size, prefs] = await Promise.all([
+        getNotificationsEnabled(), getReminderLeadMinutes(), getQuietHours(), getContentLocale(), getTextSize(), getReading(),
+      ]);
+      const [visits, prompts, notes, nextPlans] = chosen ? await Promise.all([
+        listAppointments(chosen.id), listQuestions(chosen.id), listSymptoms(chosen.id), listPlans(chosen.id),
+      ]) : [[], [], [], []] as const;
+      if (request !== revision.current) return;
+      if ((chosen?.id ?? null) !== selectedId || preferredId) resetForms();
+      setError(''); setPregnancies(records); setSelectedId(chosen?.id ?? null);
       setEditDueDate(chosen?.dueDate ?? '');
-      setNotificationsState(await getNotificationsEnabled());
-      setReminderLeadMinutesState(await getReminderLeadMinutes());
-      setQuietHoursState(await getQuietHours());
-      setContentLocaleState(await getContentLocale());
-      setTextSizeState(await getTextSize());
-      if (chosen) {
-        const [nextAppointments, nextQuestions, nextSymptoms] = await Promise.all([
-          listAppointments(chosen.id), listQuestions(chosen.id), listSymptoms(chosen.id),
-        ]);
-        setAppointments(nextAppointments);
-        setQuestions(nextQuestions);
-        setSymptoms(nextSymptoms);
-      } else {
-        setAppointments([]);
-        setQuestions([]);
-        setSymptoms([]);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Local storage could not be opened.');
+      setNotificationsState(enabled); setReminderLeadMinutesState(lead); setQuietHoursState(hours);
+      setContentLocaleState(locale); setTextSizeState(size); setReading(prefs);
+      setAppointments([...visits]); setQuestions([...prompts]); setSymptoms([...notes]); setPlans([...nextPlans]);
+    } catch {
+      if (request === revision.current) setError('Local records could not be opened. Please try again.');
     } finally {
-      setLoading(false);
+      if (request === revision.current) setLoading(false);
     }
   }
 
-  useEffect(() => { void reload(); }, []);
+  useEffect(() => { void reload(); void removeExportTemps(); }, []);
+
+  const region = library?.locale === contentLocale && (!cachedAt || now - cachedAt < 7 * 86400000)
+    ? { ...library, resources: library.resources.filter(r => Date.parse(r.expiresAt) > now) } : null;
 
   useEffect(() => {
     let current = true;
-    void loadPublishedLocales().then((locales) => {
-      if (current && locales.length) setPublishedLocales(Array.from(new Set(['en-US', ...locales])).sort());
-    });
-    return () => { current = false; };
-  }, []);
-
-  useEffect(() => {
-    let current = true;
-    if (!activePregnancy) {
-      setWeekContent({ status: 'not-configured' });
-      return () => { current = false; };
-    }
+    setLibrary(null); setCachedAt(null);
+    if (!activePregnancy) return;
+    setFetching(true);
     void (async () => {
-      const result = await loadPublishedWeeks(contentLocale);
-      if (!current) return;
-      if (result.status === 'loaded') {
-        setWeekContent(result);
-        await setCachedPublishedContent(contentLocale, JSON.stringify(result.weeks)).catch(() => undefined);
-        return;
-      }
       const cached = await getCachedPublishedContent(contentLocale).catch(() => null);
-      if (cached) {
-        try {
-          const weeks = JSON.parse(cached) as PublishedWeekContent[];
-          if (Array.isArray(weeks) && weeks.every((item) => Number.isInteger(item.week) && typeof item.title === 'string')) {
-            setWeekContent({ status: 'loaded', weeks, source: 'cached' });
-            return;
-          }
-        } catch {
-          // Ignore a malformed cache and show the normal unavailable state.
-        }
+      const copy = cached && cachedLibrary(cached, contentLocale);
+      if (!current) return;
+      if (copy) {
+        setLibrary(copy.library); setCachedAt(copy.fetchedAt);
+        setPublishedLocales(copy.library.locales);
       }
-      setWeekContent(result);
+      const live = await fetchLibrary(contentLocale);
+      if (!current) return;
+      setFetching(false);
+      if (live) {
+        setLibrary(live); setCachedAt(null); setPublishedLocales(live.locales);
+        await setCachedPublishedContent(contentLocale, JSON.stringify({ library: live, fetchedAt: Date.now() }))
+          .catch(() => Alert.alert('Offline copy unavailable', 'Reading is available while connected.'));
+      }
     })();
     return () => { current = false; };
   }, [activePregnancy?.id, contentLocale, contentRefresh]);
+
+  async function changeReading(value: ReadingPreferences) {
+    try { await saveReading(value); setReading(value); }
+    catch { Alert.alert('Could not save reading preferences'); }
+  }
 
   async function createPregnancy() {
     if (!validDate(dueDate)) {
@@ -201,7 +223,6 @@ export default function App() {
     }
     try {
       const id = await savePregnancy({ label, dueDate, plurality });
-      setSelectedId(id);
       setLabel('');
       setPlurality(1);
       setDueDate('');
@@ -232,33 +253,42 @@ export default function App() {
     if (!activePregnancy || !validAppointmentDateTime(appointmentDate.trim())) {
       Alert.alert('Check the date and time', 'Use a valid local YYYY-MM-DD HH:MM time; daylight-saving gaps are invalid.'); return;
     }
-    const payload = { startsAt: appointmentDate.trim(), type: appointmentType || null, location: null, notes: appointmentNotes || null };
+    const payload = { startsAt: appointmentDate.trim(), type: appointmentType || null, location: location.trim() || null, notes: appointmentNotes || null };
+    let appointmentId = editingAppointmentId;
     try {
-      let appointmentId = editingAppointmentId;
       if (appointmentId) await updateAppointment(appointmentId, payload);
       else appointmentId = await addAppointment({ pregnancyId: activePregnancy.id, ...payload });
-      if (notificationsEnabled && appointmentId) await scheduleAppointmentReminder({ id: appointmentId, pregnancyId: activePregnancy.id, startsAt: payload.startsAt, type: payload.type, location: payload.location, notes: payload.notes });
-      setEditingAppointmentId(null); setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes(''); await reload();
-    } catch (error) {
-      Alert.alert('Appointment saved without a reminder', error instanceof Error ? error.message : 'Please check your notification settings.');
-      await reload();
+    } catch {
+      Alert.alert('Could not save appointment', 'Your changes are still here. Try saving again.');
+      return;
     }
+    setEditingAppointmentId(null); setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes(''); setLocation('');
+    try {
+      if (notificationsEnabled) await scheduleAppointmentReminder({ id: appointmentId, pregnancyId: activePregnancy.id, ...payload });
+    } catch {
+      Alert.alert('Appointment saved', 'Check notification settings. The reminder could not be updated.');
+    }
+    await reload();
   }
 
   async function createQuestion() {
     if (!activePregnancy || !questionText.trim()) return;
     if (editingQuestionId) await updateQuestionText(editingQuestionId, questionText);
-    else await addQuestion({ pregnancyId: activePregnancy.id, text: questionText });
+    else await addQuestion({ pregnancyId: activePregnancy.id, appointmentId: linkedVisit, text: questionText });
+    setLinkedVisit(null);
     setEditingQuestionId(null); setQuestionText(''); await reload();
   }
 
   async function createSymptom() {
-    if (!activePregnancy || !symptomCategory.trim()) return;
+    if (!activePregnancy) return;
+    if (!symptomCategory.trim() && !symptomNotes.trim() && !symptomSeverity) {
+      Alert.alert('Nothing to save', 'You can skip this entry or add a label, intensity or note.'); return;
+    }
     const severity = symptomSeverity ? Number(symptomSeverity) : null;
     if (severity !== null && (!Number.isInteger(severity) || severity < 1 || severity > 5)) {
       Alert.alert('Check severity', 'Use a value from 1 to 5, or leave it empty.'); return;
     }
-    const entry = { entryType: journalType, category: symptomCategory.trim(), severity, notes: symptomNotes || null };
+    const entry = { entryType: journalType, category: symptomCategory.trim() || (journalType === 'wellbeing' ? 'Wellbeing' : 'Observation'), severity, notes: symptomNotes || null };
     if (editingSymptomId) await updateSymptomEntry(editingSymptomId, entry);
     else await addSymptom({ pregnancyId: activePregnancy.id, occurredAt: new Date().toISOString(), ...entry });
     setEditingSymptomId(null); setSymptomCategory(''); setSymptomSeverity(''); setSymptomNotes(''); await reload();
@@ -293,21 +323,21 @@ export default function App() {
   async function endPregnancy(pregnancy: Pregnancy) {
     Alert.alert(
       'Close this pregnancy record?',
-      'If your pregnancy has ended or you have experienced a loss, you can stop reminders and choose what happens to this record. No pregnancy prompts will continue for an archived record.',
+      'If your pregnancy has ended or you have experienced a loss, you can stop reminders and choose what happens to this record. Keeping it privately stops updates for this record.',
       [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Keep in archive', onPress: () => void archivePregnancy(pregnancy) },
+        { text: 'Keep privately', onPress: () => void archivePregnancy(pregnancy) },
         { text: 'Delete record', style: 'destructive', onPress: () => void removePregnancy(pregnancy) },
       ],
     );
   }
 
-  async function archivePregnancy(pregnancy: Pregnancy) {
+  async function archivePregnancy(pregnancy: Pregnancy, status: 'ended' | 'archived' = 'ended') {
     try {
-      await setPregnancyStatus(pregnancy.id, 'archived');
       await cancelPregnancyReminders(pregnancy.id);
+      await setPregnancyStatus(pregnancy.id, status);
       const nextActive = pregnancies.find((item) => item.id !== pregnancy.id && item.status === 'active');
-      setSelectedId(nextActive?.id ?? null);
+      resetPrivacy();
       setEditDueDate('');
       await reload(nextActive?.id);
     } catch (e) {
@@ -320,7 +350,7 @@ export default function App() {
       await cancelPregnancyReminders(pregnancy.id);
       await deletePregnancyRecord(pregnancy.id);
       const nextActive = pregnancies.find((item) => item.id !== pregnancy.id && item.status === 'active');
-      setSelectedId(nextActive?.id ?? null);
+      resetPrivacy();
       setEditDueDate('');
       await reload(nextActive?.id);
     } catch (e) {
@@ -477,10 +507,18 @@ export default function App() {
       if (picked.canceled) return;
       const asset = picked.assets[0];
       if (!asset) throw new Error('The selected file could not be opened.');
-      if (asset.size !== undefined && asset.size > 25 * 1024 * 1024) throw new Error('Backup files must be 25 MB or smaller.');
-      const content = await FileSystem.readAsStringAsync(asset.uri);
+      let content: string;
+      try {
+        const info = await FileSystem.getInfoAsync(asset.uri);
+        if (!info.exists || info.size > 25 * 1024 * 1024) throw new Error('Choose a backup up to 25 MB.');
+        content = await FileSystem.readAsStringAsync(asset.uri);
+      } finally {
+        if (FileSystem.cacheDirectory && asset.uri.startsWith(FileSystem.cacheDirectory)) {
+          await FileSystem.deleteAsync(asset.uri, { idempotent: true }).catch(() => undefined);
+        }
+      }
       const bundle = parseExportBundle(JSON.parse(content) as unknown);
-      const details = `${bundle.pregnancies.length} pregnancy record(s), ${bundle.appointments.length} appointment(s), ${bundle.questions.length} question(s), ${bundle.symptomEntries.length} journal entry(s), and ${bundle.postpartumEntries.length} postpartum note(s).`;
+      const details = `${bundle.pregnancies.length} pregnancy record(s), ${bundle.appointments.length} appointment(s), ${bundle.questions.length} question(s), ${bundle.symptomEntries.length} journal entry(s), ${bundle.postpartumEntries.length} postpartum note(s), and ${bundle.plans.length} plan item(s).`;
       Alert.alert(
         'Replace records with this backup?',
         `${details}\n\nCurrent records will be replaced. Appointment reminders will stay off after restore; you can turn them on in Settings.`,
@@ -496,8 +534,10 @@ export default function App() {
 
   async function applyRestore(bundle: Awaited<ReturnType<typeof parseExportBundle>>) {
     try {
+      setBusy(true);
       await Notifications.cancelAllScheduledNotificationsAsync();
       const restored = await restoreAll(bundle);
+      resetForms(); setContentRefresh(n => n + 1); setLibrary(null);
       setPostpartumPregnancyId(null);
       setPostpartumEntries([]);
       setNotificationsState(false);
@@ -510,18 +550,18 @@ export default function App() {
       await reload();
       Alert.alert('Backup restored', 'Your records are back on this device. Appointment reminders are off; turn them on in Settings when you are ready.');
     } catch (e) {
-      Alert.alert('Restore failed', e instanceof Error ? e.message : 'Your records were not restored. Please try again.');
+      const recovered = !notificationsEnabled || await rescheduleActiveReminders(reminderLeadMinutes)
+        .then(() => true).catch(() => false);
+      Alert.alert('Restore failed', recovered ? 'Check your backup and try again.' : 'Check your reminders before trying again.');
       await reload();
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function shareCareSummary() {
+  function previewCareSummary() {
     if (!activePregnancy) return;
-    const directory = FileSystem.cacheDirectory;
-    if (!directory) { Alert.alert('Summary unavailable', 'This device has no temporary file location.'); return; }
-    const uri = `${directory}pregnancy-care-summary-${Date.now()}.txt`;
-    try {
-      const text = buildCareSummary({
+      setSummaryPreview(buildCareSummary({
         preparedAt: new Date().toLocaleString(),
         dueDate: activePregnancy.dueDate,
         stageEstimate: gestationalStage(activePregnancy.dueDate),
@@ -535,13 +575,24 @@ export default function App() {
           includeOpenQuestions: includeQuestionsInSummary,
           includeJournal: includeJournalInSummary,
         },
-      });
+      }));
+  }
+
+  async function shareCareSummary() {
+    if (!activePregnancy) return;
+    const directory = FileSystem.cacheDirectory;
+    if (!directory) { Alert.alert('Summary unavailable', 'This device has no temporary file location.'); return; }
+    const uri = `${directory}pregnancy-care-summary-${Date.now()}.txt`;
+    try {
+      if (!summaryPreview) return;
+      const text = summaryPreview;
       await FileSystem.writeAsStringAsync(uri, text);
       if (!await Sharing.isAvailableAsync()) throw new Error('File sharing is not available on this device.');
       await Sharing.shareAsync(uri, { mimeType: 'text/plain', dialogTitle: 'Share care preparation summary' });
     } catch (e) {
       Alert.alert('Summary unavailable', e instanceof Error ? e.message : 'Please try again.');
     } finally {
+      resetPrivacy();
       await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
     }
   }
@@ -551,32 +602,39 @@ export default function App() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete records', style: 'destructive', onPress: async () => {
         try {
-          await Notifications.cancelAllScheduledNotificationsAsync().catch(() => undefined);
+          setBusy(true);
+          await Notifications.cancelAllScheduledNotificationsAsync();
           await removeExportTemps();
           await deleteAllLocalData();
+          resetForms(); setPlans([]); setReading(defaultReading); setLibrary(null); revision.current++;
           setPregnancies([]); setSelectedId(null); setAppointments([]); setQuestions([]); setSymptoms([]); setPostpartumEntries([]); setPostpartumPregnancyId(null); setNotificationsState(false); setScreen('home');
         } catch (e) {
           Alert.alert('Deletion incomplete', e instanceof Error ? e.message : 'The local records could not be fully removed.');
           await reload();
-        }
+        } finally { setBusy(false); }
       } },
     ]);
   }
 
-  async function contactSupport() {
+  async function contactSupport(subject = 'Pregnancy Companion feedback') {
     const email = process.env.EXPO_PUBLIC_SUPPORT_EMAIL?.trim();
     if (!email) {
       Alert.alert('Support contact unavailable', 'This build does not have a support email configured.');
       return;
     }
     try {
-      await Linking.openURL(`mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent('Pregnancy Companion feedback')}`);
+      await Linking.openURL(`mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(subject)}`);
     } catch {
       Alert.alert('Could not open email', 'Try again or use your device email app. No app records were attached.');
     }
   }
 
   function renderSetup() {
+    if (pregnancies.length) return <Card>
+      <ScaledText style={styles.heading}>Your records</ScaledText>
+      <ScaledText style={styles.body}>Tracking is off. You can review saved records or start a new one whenever you choose.</ScaledText>
+      <Button title="View records" onPress={() => setScreen('pregnancies')} />
+    </Card>;
     return <Card>
       <ScaledText style={styles.heading}>Start a private pregnancy record</ScaledText>
       <ScaledText style={styles.body}>Your records stay on this device. Add a due date to see a date-based week estimate.</ScaledText>
@@ -584,36 +642,39 @@ export default function App() {
       <Field label="Optional label" value={label} onChangeText={setLabel} placeholder="My pregnancy" />
       <ScaledText style={styles.label}>Pregnancy type (optional)</ScaledText>
       {[1, 2, 3].map((count) => <Button key={count} title={`${count === 1 ? 'One baby' : count === 2 ? 'Twins' : 'Triplets or more'}${plurality === count ? ' · Selected' : ''}`} secondary onPress={() => setPlurality(count as Pregnancy['plurality'])} />)}
+      {validDate(dueDate) && <ScaledText style={styles.body}>Estimated stage today · {gestationalStage(dueDate)}</ScaledText>}
       <Button title="Save pregnancy" onPress={() => void createPregnancy()} />
     </Card>;
   }
 
-  function renderWeekContent() {
-    if (weekContent.status === 'not-configured') {
-      return <ScaledText style={styles.body}>Reviewed weekly content will appear when a content API URL is configured. No unreviewed pregnancy guidance is shown.</ScaledText>;
-    }
-    if (weekContent.status === 'unavailable') {
-      return <ScaledText style={styles.body}>Reviewed content could not be loaded. Check your connection and try again later.</ScaledText>;
-    }
-    const content: PublishedWeekContent | undefined = weekContent.weeks.find((item) => item.week === gestationalWeek(activePregnancy?.dueDate ?? ''));
-    if (!content) return <ScaledText style={styles.body}>No clinician-reviewed content has been published for this week yet.</ScaledText>;
+  const libraryProps = region && {
+    library: region, reading, save: changeReading, correction: (reference: string) => Alert.alert(
+      'Suggest a correction', `The subject will include ${reference}. No personal records are attached.`,
+      [{ text: 'Cancel' }, { text: 'Open feedback', onPress: () => void contactSupport('Correction · ' + reference) }]),
+  };
+
+  function renderReading(full: boolean) {
+    const week = activePregnancy && gestationalWeek(activePregnancy.dueDate);
+    const item = region?.weeks.find(w => w.week === week && !reading.hidden.includes(w.locale + '/' + w.week));
     return <>
-      {weekContent.source === 'cached' && <ScaledText style={styles.caption}>Showing previously downloaded, clinician-reviewed content while offline.</ScaledText>}
-      <ScaledText style={styles.kicker}>WEEK {content.week} · {content.locale}</ScaledText>
-      <ScaledText style={styles.heading}>{content.title}</ScaledText>
-      <ScaledText style={styles.body}>{content.development}</ScaledText>
-      <ScaledText style={styles.body}>{content.maternalChanges}</ScaledText>
-      <ScaledText style={styles.body}>{content.practicalInfo}</ScaledText>
-      <ScaledText style={styles.caption}>Reviewed by {content.reviewerRole} · {content.reviewedAt} · version {content.contentVersion}</ScaledText>
-      <ScaledText style={styles.caption}>Sources</ScaledText>
-      {content.sources.map((source, index) => <ScaledText key={`${source.url}-${index}`} style={styles.caption}>{source.title} · {source.publisher} · {source.url}</ScaledText>)}
+      <Card>
+        <ScaledText style={styles.heading}>{full ? 'Reading and resources' : 'This week'}</ScaledText>
+        {cachedAt !== null && region && <ScaledText style={styles.caption}>Saved copy from {new Date(cachedAt).toLocaleDateString()}. Updates may be available.</ScaledText>}
+        {fetching && <ScaledText style={styles.caption}>Checking for updates…</ScaledText>}
+        {!full && item && libraryProps ? <Article key={item.locale + item.week} item={item} {...libraryProps} /> :
+          (!full || !region) && <ScaledText style={styles.body}>No reviewed reading to show here yet. Your personal plan is available offline.</ScaledText>}
+        <Button title={full ? 'Back to home' : 'Browse library and local resources'} secondary onPress={() => setScreen(full ? 'home' : 'library')} />
+        <Button title="Refresh reviewed content" secondary onPress={() => setContentRefresh(n => n + 1)} />
+      </Card>
+      {full && libraryProps && <LibraryView {...libraryProps} />}
     </>;
   }
 
   function renderHome() {
     if (!activePregnancy) return renderSetup();
-    const nextAppointment = appointments[0];
+    const nextAppointment = appointments.find(a => (parseLocalAppointmentDateTime(a.startsAt)?.getTime() ?? 0) >= now);
     const timeline = [
+      ...plans.filter(i => i.kind === 'Milestones').map(i => ({ at: i.createdAt, label: 'Milestone', detail: i.text })),
       ...appointments.map((item) => ({ at: item.startsAt.replace(' ', 'T'), label: 'Appointment', detail: `${item.startsAt}${item.type ? ` · ${item.type}` : ''}` })),
       ...questions.map((item) => ({ at: item.createdAt, label: item.status === 'asked' ? 'Question asked' : 'Question saved', detail: item.text })),
       ...symptoms.map((item) => ({ at: item.occurredAt, label: item.entryType === 'wellbeing' ? 'Wellbeing note' : 'Symptom note', detail: item.category })),
@@ -628,13 +689,15 @@ export default function App() {
         <ScaledText style={styles.caption}>Date estimate only. Confirm pregnancy dating with your care team.</ScaledText>
       </Card>
       <Card>
-        <ScaledText style={styles.heading}>This week</ScaledText>
-        {renderWeekContent()}
-        <Button title="Refresh reviewed content" secondary onPress={() => setContentRefresh((value) => value + 1)} />
+        <ScaledText style={styles.heading}>My plan</ScaledText>
+        <ScaledText style={styles.body}>Checklists, contacts, birth preferences, milestones and support tasks</ScaledText>
+        {plans.some(p => p.kind === 'Timer' && !p.finishedAt) && <ScaledText style={styles.caption}>A timer is running</ScaledText>}
+        <Button title="Open plan and share items" onPress={() => setScreen('planner')} />
       </Card>
+      {renderReading(false)}
       <Card>
         <ScaledText style={styles.heading}>Prepare for care</ScaledText>
-        {nextAppointment ? <ScaledText style={styles.body}>Next appointment: {nextAppointment.startsAt}{nextAppointment.type ? ` · ${nextAppointment.type}` : ''}</ScaledText> : <ScaledText style={styles.body}>No appointment saved yet.</ScaledText>}
+        {nextAppointment ? <ScaledText style={styles.body}>Next appointment: {nextAppointment.startsAt}{nextAppointment.type ? ` · ${nextAppointment.type}` : ''}</ScaledText> : <ScaledText style={styles.body}>No upcoming appointments.</ScaledText>}
         <ScaledText style={styles.body}>{questions.filter((question) => question.status === 'open').length} open question(s) saved for your next visit.</ScaledText>
         <Button title="Appointments & questions" onPress={() => setScreen('appointments')} />
       </Card>
@@ -645,7 +708,31 @@ export default function App() {
     </>;
   }
 
+  const [historyId, setHistoryId] = useState<string | null>(null);
+  const [history, setHistory] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    setHistory([]);
+    if (historyId) void Promise.all([listAppointments(historyId), listQuestions(historyId), listSymptoms(historyId),
+      listPostpartumEntries(historyId), listPlans(historyId)]).then(([visits, asks, notes, after, tasks]) => {
+        if (current) setHistory([
+          ...visits.map(i => [i.startsAt, i.type, i.location, i.notes].filter(Boolean).join(' · ')),
+          ...asks.map(i => i.status + ' · ' + i.text),
+          ...notes.map(i => [i.occurredAt, i.category, i.severity, i.notes].filter(Boolean).join(' · ')),
+          ...after.map(i => i.kind + ' · ' + i.notes), ...tasks.map(i => i.kind + ' · ' + i.text),
+        ]);
+      }).catch(() => { if (current) setHistory(['Could not load saved details.']); });
+    return () => { current = false; };
+  }, [historyId]);
+  useEffect(() => { if (screen !== 'pregnancies') setHistoryId(null); }, [screen]);
+
   function renderPregnancies() {
+    if (historyId) return <Card>
+      <ScaledText style={styles.heading}>Saved record</ScaledText>
+      <Button title="Back to records" secondary onPress={() => setHistoryId(null)} />
+      {history.length ? history.map((line, index) => <ScaledText key={index} style={styles.listItem}>{line}</ScaledText>)
+        : <ScaledText style={styles.body}>No saved details to display.</ScaledText>}
+    </Card>;
     return <>
       <Card>
         <ScaledText style={styles.heading}>Pregnancy records</ScaledText>
@@ -661,8 +748,16 @@ export default function App() {
         <ScaledText style={styles.body}>Due date {pregnancy.dueDate} · {pregnancy.status}{pregnancy.plurality > 1 ? ` · ${pregnancy.plurality === 2 ? 'Twins' : 'Triplets or more'}` : ''}</ScaledText>
         {pregnancy.id === activePregnancy?.id && pregnancy.status === 'active' && <><Field label="Update due date (YYYY-MM-DD)" value={editDueDate} onChangeText={setEditDueDate} placeholder="2027-08-24" /><Button title="Save due date" secondary onPress={() => void updateDueDate()} /></>}
         {pregnancy.status === 'active' && <Button title="Use this record" onPress={() => { setEditDueDate(''); setScreen('home'); void reload(pregnancy.id); }} />}
-        {pregnancy.status === 'active' && <Button title="End or close this record" secondary onPress={() => void endPregnancy(pregnancy)} />}
-        {pregnancy.status === 'archived' && <Button title="Baby has arrived? Start postpartum notes" secondary onPress={() => void openPostpartumNotes(pregnancy)} />}
+        {pregnancy.status === 'active' && <Button title="End tracking or record a loss" secondary onPress={() => void endPregnancy(pregnancy)} />}
+        {pregnancy.status === 'active' && <Button title="Move to postpartum" secondary onPress={() =>
+          Alert.alert('Close pregnancy tracking?', 'Reminders for this record will stop. Postpartum notes will be available in Records.',
+            [{ text: 'Cancel' }, { text: 'Continue', onPress: () => void archivePregnancy(pregnancy, 'archived') }])} />}
+        {pregnancy.status !== 'active' && <>
+          <Button title="View saved record" secondary onPress={() => setHistoryId(pregnancy.id)} />
+          <Button title="Delete this record" danger onPress={() => Alert.alert('Permanently remove this record?', 'Its notes, plans and appointments will also be deleted.', [
+            { text: 'Cancel' }, { text: 'Delete', style: 'destructive', onPress: () => void removePregnancy(pregnancy) }])} />
+        </>}
+        {pregnancy.status === 'archived' && <Button title="Open postpartum notes" secondary onPress={() => void openPostpartumNotes(pregnancy)} />}
       </Card>)}
     </>;
   }
@@ -675,29 +770,45 @@ export default function App() {
         <ScaledText style={styles.caption}>Use a local date and time, for example 2027-01-18 09:30.</ScaledText>
         <Field label="Date and time" value={appointmentDate} onChangeText={setAppointmentDate} placeholder="2027-01-18 09:30" />
         <Field label="Appointment type (optional)" value={appointmentType} onChangeText={setAppointmentType} placeholder="Midwife visit" />
+        <Field label="Location (optional)" value={location} onChangeText={setLocation} placeholder="Clinic or meeting place" />
         <Field label="Notes (optional)" value={appointmentNotes} onChangeText={setAppointmentNotes} placeholder="Anything you want to remember" multiline />
-        <Button title={editingAppointmentId ? 'Save changes' : 'Save appointment'} onPress={() => void createAppointment()} />{editingAppointmentId && <Button title="Cancel edit" secondary onPress={() => { setEditingAppointmentId(null); setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes(''); }} /> }
+        <Button title={editingAppointmentId ? 'Save changes' : 'Save appointment'} onPress={() => void createAppointment()} />{editingAppointmentId && <Button title="Cancel edit" secondary onPress={() => { setEditingAppointmentId(null); setAppointmentDate(''); setAppointmentType(''); setAppointmentNotes(''); setLocation(''); }} /> }
       </Card>
       <Card>
         <ScaledText style={styles.heading}>Questions for your care team</ScaledText>
+        {!editingQuestionId && <>
+          {!questionText && ['What should I bring to the next visit?', 'Who should I contact between visits?', 'What are my options?'].map(q =>
+            <Button key={q} secondary title={q} onPress={() => setQuestionText(q)} />)}
+          {appointments.map(a => <Button key={a.id} secondary={linkedVisit !== a.id}
+            title={`${linkedVisit === a.id ? 'Unlink' : 'Link to'} · ${a.startsAt} ${a.type ?? ''}`}
+            onPress={() => setLinkedVisit(linkedVisit === a.id ? null : a.id)} />)}
+        </>}
         <Field label="Question" value={questionText} onChangeText={setQuestionText} placeholder="What would I like to ask?" multiline />
         <Button title={editingQuestionId ? 'Save question changes' : 'Save question'} onPress={() => void createQuestion()} />
         {editingQuestionId && <Button title="Cancel question edit" secondary onPress={() => { setEditingQuestionId(null); setQuestionText(''); }} />}
-        {questions.map((question) => <View key={question.id}><ScaledText style={styles.listItem}>• {question.text} ({question.status})</ScaledText><Button title="Edit question" secondary onPress={() => { setEditingQuestionId(question.id); setQuestionText(question.text); }} /><Button title={question.status === 'open' ? 'Mark as asked' : 'Reopen question'} secondary onPress={async () => { await setQuestionStatus(question.id, question.status === 'open' ? 'asked' : 'open'); await reload(); }} /><Button title="Delete question" danger onPress={async () => { await deleteQuestion(question.id); if (editingQuestionId === question.id) { setEditingQuestionId(null); setQuestionText(''); } await reload(); }} /></View>)}
+        {questions.map((question) => <View key={question.id}><ScaledText style={styles.listItem}>• {question.text} ({question.status}) {appointments.find(a => a.id === question.appointmentId)?.startsAt}</ScaledText><Button title="Edit question" secondary onPress={() => { setEditingQuestionId(question.id); setQuestionText(question.text); }} /><Button title={question.status === 'open' ? 'Mark as asked' : 'Reopen question'} secondary onPress={async () => { await setQuestionStatus(question.id, question.status === 'open' ? 'asked' : 'open'); await reload(); }} /><Button title="Delete question" danger onPress={async () => { await deleteQuestion(question.id); if (editingQuestionId === question.id) { setEditingQuestionId(null); setQuestionText(''); } await reload(); }} /></View>)}
       </Card>
       <Card>
+        {summaryPreview ? <>
+          <ScaledText style={styles.heading}>Review before sharing</ScaledText>
+          <ScaledText style={styles.body}>{summaryPreview}</ScaledText>
+          <Button title="Share this summary" onPress={() => void shareCareSummary()} />
+          <Button title="Change selection" secondary onPress={() => setSummaryPreview('')} />
+          <Button title="Cancel sharing" secondary onPress={resetPrivacy} />
+        </> : <>
         <ScaledText style={styles.heading}>Shareable care summary</ScaledText>
         <ScaledText style={styles.caption}>Nothing is shared until you tap Share. Choose which sections to include. Appointment notes and journal entries start off.</ScaledText>
         <Button title={`Estimated due date: ${includeDueDateInSummary ? 'Include' : 'Hide'}`} secondary onPress={() => setIncludeDueDateInSummary(!includeDueDateInSummary)} />
-        <Button title={`Appointments: ${includeAppointmentsInSummary ? 'Include' : 'Hide'}`} secondary onPress={() => setIncludeAppointmentsInSummary(!includeAppointmentsInSummary)} />
+        <Button title={`Appointments: ${includeAppointmentsInSummary ? 'Include' : 'Hide'}`} secondary onPress={() => { setIncludeAppointmentsInSummary(!includeAppointmentsInSummary); setIncludeAppointmentNotesInSummary(false); }} />
         {includeAppointmentsInSummary && <Button title={`Appointment notes: ${includeAppointmentNotesInSummary ? 'Include' : 'Exclude'}`} secondary onPress={() => setIncludeAppointmentNotesInSummary(!includeAppointmentNotesInSummary)} />}
         <Button title={`Open questions: ${includeQuestionsInSummary ? 'Include' : 'Hide'}`} secondary onPress={() => setIncludeQuestionsInSummary(!includeQuestionsInSummary)} />
         <Button title={`Symptom and wellbeing journal: ${includeJournalInSummary ? 'Include' : 'Exclude'}`} secondary onPress={() => setIncludeJournalInSummary(!includeJournalInSummary)} />
-        <Button title="Share care-preparation summary" onPress={() => void shareCareSummary()} />
+        <Button title="Preview care summary" onPress={previewCareSummary} />
+        </>}
       </Card>
       <Card>
         <ScaledText style={styles.heading}>Saved appointments</ScaledText>
-        {appointments.length ? appointments.map((appointment) => <View key={appointment.id}><ScaledText style={styles.listItem}>• {appointment.startsAt}{appointment.type ? ` · ${appointment.type}` : ''}{appointment.notes ? `\n  ${appointment.notes}` : ''}</ScaledText><Button title="Edit appointment" secondary onPress={() => { setEditingAppointmentId(appointment.id); setAppointmentDate(appointment.startsAt); setAppointmentType(appointment.type ?? ''); setAppointmentNotes(appointment.notes ?? ''); }} /><Button title="Delete appointment" danger onPress={async () => { await cancelAppointmentReminder(appointment.id); await deleteAppointment(appointment.id); if (editingAppointmentId === appointment.id) setEditingAppointmentId(null); await reload(); }} /></View>) : <ScaledText style={styles.body}>No appointments saved.</ScaledText>}
+        {appointments.length ? appointments.map((appointment) => <View key={appointment.id}><ScaledText style={styles.listItem}>• {appointment.startsAt}{appointment.type ? ` · ${appointment.type}` : ''}{appointment.location ? ' · ' + appointment.location : ''}{appointment.notes ? `\n  ${appointment.notes}` : ''}</ScaledText><Button title="Edit appointment" secondary onPress={() => { setEditingAppointmentId(appointment.id); setAppointmentDate(appointment.startsAt); setAppointmentType(appointment.type ?? ''); setAppointmentNotes(appointment.notes ?? ''); setLocation(appointment.location ?? ''); }} /><Button title="Delete appointment" danger onPress={async () => { await cancelAppointmentReminder(appointment.id); await deleteAppointment(appointment.id); if (linkedVisit === appointment.id) setLinkedVisit(null); if (editingAppointmentId === appointment.id) setEditingAppointmentId(null); await reload(); }} /></View>) : <ScaledText style={styles.body}>No appointments saved.</ScaledText>}
       </Card>
     </>;
   }
@@ -707,7 +818,7 @@ export default function App() {
     return <>
       <Card>
         <ScaledText style={styles.heading}>Optional symptom and wellbeing journal</ScaledText>
-        <ScaledText style={styles.caption}>This journal stores what you choose to enter. It does not diagnose symptoms or assess urgency. Every field is optional except the short label.</ScaledText>
+        <ScaledText style={styles.caption}>This journal stores what you choose to enter. It does not diagnose symptoms or assess urgency. Add only what you want to remember.</ScaledText>
         <Button title={`Entry type: ${journalType === 'symptom' ? 'Symptom' : 'Wellbeing'}`} secondary onPress={() => setJournalType(journalType === 'symptom' ? 'wellbeing' : 'symptom')} />
         <Field label={journalType === 'symptom' ? 'Symptom or observation' : 'How you are feeling (optional label)'} value={symptomCategory} onChangeText={setSymptomCategory} placeholder={journalType === 'symptom' ? 'For example: sleep, nausea, or a note' : 'For example: calm, worried, tired, or skip'} />
         <Field label="Severity or intensity (optional, 1–5)" value={symptomSeverity} onChangeText={setSymptomSeverity} placeholder="Leave empty if you prefer" keyboardType="number-pad" />
@@ -757,7 +868,8 @@ export default function App() {
         <Field label="Quiet hours end (local HH:MM)" value={quietHours.end} onChangeText={(end) => setQuietHoursState({ ...quietHours, end })} placeholder="07:00" />
         <Button title="Save quiet hours" secondary onPress={() => void saveQuietHours(quietHours)} />
         <ScaledText style={styles.caption}>Reminders that fall during quiet hours move to the next quiet-hours end, unless that would be after the appointment.</ScaledText>
-        <Button title="Export my records" onPress={() => void exportData()} />
+        <Button title="Export my records" onPress={() => Alert.alert('Export all records?', 'The file will include notes, plans and archived records in readable text. Store it privately.', [
+          { text: 'Cancel' }, { text: 'Export', onPress: () => void exportData() }])} />
         <ScaledText style={styles.caption}>Exports are readable JSON files. Keep them somewhere private. You can restore one later; restoring replaces the records currently on this device.</ScaledText>
         <Button title="Restore records from backup" secondary onPress={() => void restoreData()} />
         <Button title="Delete all local records" onPress={() => void deleteData()} danger />
@@ -765,7 +877,7 @@ export default function App() {
       <Card>
         <ScaledText style={styles.heading}>Content language</ScaledText>
         <ScaledText style={styles.caption}>The app requests only the selected language catalog and chooses the current week on-device. If a locale has no approved content, the app does not substitute another region’s material.</ScaledText>
-        {publishedLocales.map((locale) => <Button key={locale} title={`${locale}${contentLocale === locale ? ' · Selected' : ''}`} secondary onPress={() => void changeContentLocale(locale)} />)}
+        {Array.from(new Set([contentLocale, 'en-US', ...publishedLocales])).map((locale) => <Button key={locale} title={`${locale}${contentLocale === locale ? ' · Selected' : ''}`} secondary onPress={() => void changeContentLocale(locale)} />)}
       </Card>
       <Card>
         <ScaledText style={styles.heading}>Health content</ScaledText>
@@ -779,18 +891,25 @@ export default function App() {
     </>;
   }
 
+  const androidInsets = Platform.OS === 'android' ? { paddingTop: StatusBar.currentHeight ?? 28, paddingBottom: 48 } : {};
+  if (busy) return <SafeAreaView style={styles.safe}><ScaledText style={styles.loading}>Updating private records…</ScaledText></SafeAreaView>;
   if (loading) return <SafeAreaView style={styles.safe}><ScaledText style={styles.loading}>Opening encrypted local records…</ScaledText></SafeAreaView>;
-  return <TextScaleContext.Provider value={textSize === 'large' ? 1.2 : 1}><SafeAreaView style={styles.safe}>
+  return <TextScaleContext.Provider value={textSize === 'large' ? 1.2 : 1}><SafeAreaView style={[styles.safe, androidInsets]}>
     <StatusBar barStyle="dark-content" />
     <View style={styles.header}><ScaledText style={styles.brand}>Pregnancy Companion</ScaledText><ScaledText style={styles.headerCaption}>Private by default</ScaledText></View>
     {error ? <View style={styles.error}><ScaledText style={styles.errorText}>{error}</ScaledText><Button title="Try again" onPress={() => { setLoading(true); void reload(); }} /></View> : null}
-    <ScrollView contentContainerStyle={styles.content}>
+    <ScrollView key={screen + selectedId} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
+      {!error && <>
+      {screen === 'planner' && activePregnancy && <Planner key={activePregnancy.id} owner={activePregnancy.id} plans={plans}
+        appointments={appointments} reload={reload} back={() => setScreen('home')} />}
+      {screen === 'library' && activePregnancy && renderReading(true)}
       {screen === 'home' && renderHome()}
       {screen === 'pregnancies' && renderPregnancies()}
       {screen === 'appointments' && renderAppointments()}
       {screen === 'journal' && renderJournal()}
       {screen === 'postpartum' && renderPostpartum()}
       {screen === 'settings' && renderSettings()}
+      </>}
     </ScrollView>
     <View style={styles.nav}>
       {([['home', 'Home'], ['pregnancies', 'Records'], ['appointments', 'Care prep'], ['journal', 'Journal'], ['settings', 'Settings']] as const).map(([key, title]) =>
@@ -801,57 +920,3 @@ export default function App() {
     </View>
   </SafeAreaView></TextScaleContext.Provider>;
 }
-
-function ScaledText(props: React.ComponentProps<typeof Text>) {
-  const scale = useContext(TextScaleContext);
-  const flat = StyleSheet.flatten(props.style) ?? {};
-  return <Text {...props} style={[flat, typeof flat.fontSize === 'number' ? { fontSize: flat.fontSize * scale } : null, typeof flat.lineHeight === 'number' ? { lineHeight: flat.lineHeight * scale } : null]} />;
-}
-
-function Card({ children }: { children: React.ReactNode }) {
-  return <View style={styles.card}>{children}</View>;
-}
-
-function Field(props: React.ComponentProps<typeof TextInput> & { label: string }) {
-  const { label, ...inputProps } = props;
-  const scale = useContext(TextScaleContext);
-  return <View style={styles.fieldWrap}><ScaledText style={styles.label}>{label}</ScaledText><TextInput {...inputProps} accessibilityLabel={label} style={[styles.input, { fontSize: 16 * scale }, inputProps.multiline && styles.multiline]} placeholderTextColor="#68717d" /></View>;
-}
-
-function Button({ title, onPress, secondary, danger }: { title: string; onPress: () => void; secondary?: boolean; danger?: boolean }) {
-  return <Pressable accessibilityRole="button" onPress={onPress} style={[styles.button, secondary && styles.buttonSecondary, danger && styles.buttonDanger]}>
-    <ScaledText style={[styles.buttonText, secondary && styles.buttonSecondaryText]}>{title}</ScaledText>
-  </Pressable>;
-}
-
-const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: '#f5f7f5' },
-  header: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 14, backgroundColor: '#f5f7f5' },
-  brand: { fontSize: 22, fontWeight: '700', color: '#173c38' },
-  headerCaption: { marginTop: 3, fontSize: 13, color: '#52625e' },
-  content: { padding: 16, paddingBottom: 26 },
-  card: { backgroundColor: '#ffffff', borderRadius: 18, padding: 18, marginBottom: 14, borderWidth: 1, borderColor: '#e3e9e5' },
-  kicker: { fontSize: 12, color: '#366a60', fontWeight: '700', letterSpacing: 0.7, marginBottom: 5 },
-  heading: { fontSize: 20, lineHeight: 27, fontWeight: '700', color: '#1e302d', marginBottom: 9 },
-  stage: { fontSize: 25, lineHeight: 32, fontWeight: '700', color: '#257365', marginBottom: 6 },
-  body: { fontSize: 16, lineHeight: 23, color: '#384540', marginBottom: 8 },
-  caption: { fontSize: 13, lineHeight: 19, color: '#5b6963', marginBottom: 8 },
-  fieldWrap: { marginTop: 8, marginBottom: 8 },
-  label: { fontSize: 14, fontWeight: '600', color: '#34433e', marginBottom: 5 },
-  input: { minHeight: 46, borderRadius: 10, borderWidth: 1, borderColor: '#b9c8c1', backgroundColor: '#fff', paddingHorizontal: 12, paddingVertical: 10, color: '#17231f', fontSize: 16 },
-  multiline: { minHeight: 82, textAlignVertical: 'top' },
-  button: { minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 14, borderRadius: 10, backgroundColor: '#1e6659', marginTop: 8 },
-  buttonSecondary: { backgroundColor: '#e7f0ed', borderWidth: 1, borderColor: '#bad1c9' },
-  buttonDanger: { backgroundColor: '#9e3434' },
-  buttonText: { fontSize: 15, fontWeight: '700', color: '#fff' },
-  buttonSecondaryText: { color: '#1d5046' },
-  listItem: { fontSize: 15, lineHeight: 22, color: '#34433e', marginTop: 10 },
-  nav: { flexDirection: 'row', backgroundColor: '#fff', borderTopWidth: 1, borderColor: '#dce5e0', paddingHorizontal: 4, paddingTop: 7, paddingBottom: 10 },
-  navItem: { flex: 1, minHeight: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 10, paddingHorizontal: 2 },
-  navSelected: { backgroundColor: '#e4f1ec' },
-  navText: { fontSize: 12, color: '#59665f', fontWeight: '500' },
-  navTextSelected: { color: '#15584a', fontWeight: '700' },
-  error: { marginHorizontal: 16, marginBottom: 8, padding: 12, borderRadius: 12, backgroundColor: '#fff0ee', borderColor: '#e3b6ae', borderWidth: 1 },
-  errorText: { fontSize: 14, lineHeight: 20, color: '#742c22' },
-  loading: { flex: 1, textAlign: 'center', textAlignVertical: 'center', padding: 24, fontSize: 16, color: '#34433e' },
-});

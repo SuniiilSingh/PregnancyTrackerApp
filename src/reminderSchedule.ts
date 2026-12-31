@@ -92,7 +92,7 @@ export function calculateReminderDate(
     reminder = new Date(appointment.getTime() - leadMinutes * 60_000);
   }
   const adjusted = applyQuietHours(reminder, quietHours);
-  return adjusted && adjusted.getTime() > now.getTime() && adjusted.getTime() < appointment.getTime() ? adjusted : null;
+  return adjusted && adjusted.getTime() > now.getTime() && adjusted.getTime() <= appointment.getTime() ? adjusted : null;
 }
 
 export type ReminderReference = { appointmentId: string; pregnancyId: string; notificationId: string };
