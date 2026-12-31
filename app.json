@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Pregnancy Companion",
+    "slug": "pregnancy-companion",
+    "scheme": "pregnancy-companion",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.sun.pregnancycompanion"
+    },
+    "android": {
+      "package": "com.sun.pregnancycompanion"
+    },
+    "plugins": [
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true
+        }
+      ],
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true,
+          "faceIDPermission": "Allow Pregnancy Companion to protect your local records."
+        }
+      ],
+      "expo-notifications"
+    ]
+  }
+}

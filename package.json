@@ -1,0 +1,29 @@
+{
+  "name": "pregnancy-tracker-app",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "typecheck": "tsc --noEmit",
+    "test:reminders": "node tests/reminderSchedule.test.cjs"
+  },
+  "dependencies": {
+    "expo": "~58.0.0",
+    "expo-crypto": "~58.0.0",
+    "expo-file-system": "~58.0.0",
+    "expo-notifications": "~58.0.0",
+    "expo-secure-store": "~58.0.0",
+    "expo-sharing": "~58.0.0",
+    "expo-sqlite": "~58.0.0",
+    "expo-status-bar": "~3.0.0",
+    "react": "19.3.0",
+    "react-native": "0.88.0"
+  },
+  "devDependencies": {
+    "@types/react": "~19.2.0",
+    "typescript": "~5.9.0"
+  }
+}
